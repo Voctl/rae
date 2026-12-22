@@ -224,6 +224,8 @@ typedef struct {
     int line;
     int is_global;
     int defined;
+    int is_stack;         /* declared stack region */
+    int is_internal;      /* assembler-owned scratch symbol */
     int elfsym;           /* filled by ELF writer */
 } Symbol;
 
@@ -251,6 +253,7 @@ typedef struct {
     unsigned char *init;
     size_t init_len;
     int line;
+    int is_stack;         /* stack region backed by .bss */
 } RegionDecl;
 
 typedef struct {
@@ -289,6 +292,9 @@ typedef struct {
     const char *input_path;
     const Source *src;
     int trap_count;
+    int stack_count;
+    const char *stack_name;
+    int stack_line;
 } Program;
 
 typedef struct {

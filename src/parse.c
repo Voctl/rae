@@ -131,7 +131,7 @@ static int kw(Token *t, const char *s)
 static int is_reserved(const char *name)
 {
     static const char *const words[] = {
-        "section", "region", "const", "global", "extern", "unsafe",
+        "section", "region", "stack", "const", "global", "extern", "unsafe",
         "text", "rodata", "data", "bss", "ro", "rw",
         "byte", "word", "dword", "qword", NULL
     };
@@ -513,6 +513,54 @@ static void parse_region(Parser *p)
     r->init = init;
     r->init_len = init_len;
     r->line = nt->line;
+    r->is_stack = 0;
+}
+
+/* ---- bounded stack declaration ---- */
+
+static void parse_stack(Parser *p)
+{
+    Token *nt = cur(p);
+    const char *name = parse_name(p, "stack name");
+    if (!name) {
+        skip_line(p);
+        return;
+    }
+    if (!expect(p, TK_COLON))
+        return;
+    uint64_t size = parse_expr(p, 1);
+    if (size < 16 || size > MAX_REGION_SIZE || (size & 15u) != 0) {
+        error_at(p->src, nt->line, nt->col,
+                 "stack size must be a multiple of 16 between 16 and %llu bytes",
+                 (unsigned long long)MAX_REGION_SIZE);
+        size = 16;
+    }
+    if (!expect_line_end(p))
+        return;
+    Program *pr = p->prog;
+    if (pr->stack_count > 0) {
+        error_at(p->src, nt->line, nt->col,
+                 "multiple stack declarations (first at line %d)",
+                 pr->stack_line);
+        return;
+    }
+    if (pr->nregions == pr->regions_cap) {
+        pr->regions_cap = pr->regions_cap ? pr->regions_cap * 2 : 8;
+        pr->regions = xrealloc(pr->regions,
+                               (size_t)pr->regions_cap * sizeof(RegionDecl));
+    }
+    RegionDecl *r = &pr->regions[pr->nregions++];
+    r->name = name;
+    r->sec = SEC_BSS;
+    r->perm = PERM_RW;
+    r->size = size;
+    r->init = NULL;
+    r->init_len = 0;
+    r->line = nt->line;
+    r->is_stack = 1;
+    pr->stack_count = 1;
+    pr->stack_name = name;
+    pr->stack_line = nt->line;
 }
 
 /* ---- operands and instructions ---- */
@@ -777,6 +825,11 @@ static void parse_statement(Parser *p)
             parse_region(p);
             return;
         }
+        if (strcmp(t->s, "stack") == 0) {
+            advance(p);
+            parse_stack(p);
+            return;
+        }
         if (strcmp(t->s, "const") == 0) {
             advance(p);
             parse_const(p);
@@ -850,6 +903,7 @@ static void layout_regions(Program *p, const Source *src)
         s->sec = r->sec;
         s->size = r->size;
         s->offset = 0;
+        s->is_stack = r->is_stack;
 
         if (r->sec == SEC_TEXT || r->sec == SEC_NONE) {
             error_line(src, r->line,
@@ -894,8 +948,12 @@ static void layout_regions(Program *p, const Source *src)
             s->offset = p->data.len;
             bytes_put(&p->data, r->init, r->init_len);
         } else {
+            if (r->is_stack)
+                p->bss_size = (p->bss_size + 15u) & ~(uint64_t)15u;
             s->offset = p->bss_size;
             p->bss_size += r->size;
+            if (r->is_stack)
+                p->bss_size = (p->bss_size + 15u) & ~(uint64_t)15u;
         }
         xfree(r->init);
         r->init = NULL;

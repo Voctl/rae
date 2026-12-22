@@ -247,6 +247,30 @@ static void expect_run(const char *label, const char *src, int want_code,
     free(exe);
 }
 
+static void expect_trap(const char *label, const char *src, const char *needle)
+{
+    write_src(src);
+    char *exe = join_path(g_work, "prog.exe");
+    RunResult a = run_rae5("-o", exe, g_src_path, NULL, NULL);
+    CHECK_MSG(a.ran && a.exited && a.code == 0,
+              "[%s] assemble/link failed (code=%d sig=%d)\n%s", label,
+              a.code, a.sig, a.err ? a.err : "");
+    if (a.exited && a.code == 0) {
+        const char *argv[] = {exe, NULL};
+        RunResult r;
+        run_cmd(argv, &r, 5000);
+        CHECK_MSG(r.ran && r.exited && r.code == 71,
+                  "[%s] expected trap exit 71, got %d (sig=%d)\nstderr: %s",
+                  label, r.code, r.sig, r.err ? r.err : "");
+        CHECK_MSG(r.err && contains(r.err, needle),
+                  "[%s] stderr lacks '%s':\n%s", label, needle,
+                  r.err ? r.err : "");
+        run_result_free(&r);
+    }
+    run_result_free(&a);
+    free(exe);
+}
+
 static void expect_text(const char *label, const char *src,
                         const unsigned char *want, size_t want_len)
 {
@@ -480,8 +504,17 @@ static void test_arch_tables(void)
 static void check_text_body(const char *label, const char *body,
                             const unsigned char *want, size_t want_len)
 {
-    char src[4096];
-    int n = snprintf(src, sizeof(src),
+    char src[8192];
+    int stacky = strstr(body, "push") || strstr(body, "pop") ||
+                 strstr(body, "call") || strstr(body, "ret") ||
+                 strstr(body, "rsp") || strstr(body, "spl") ||
+                 strstr(body, "esp");
+    int n;
+    if (stacky)
+        n = snprintf(src, sizeof(src),
+                     "section text\nglobal _start\n_start:\nunsafe {\n%s\n}\n", body);
+    else
+        n = snprintf(src, sizeof(src),
                      "section text\nglobal _start\n_start:\n%s\n", body);
     if (n < 0 || (size_t)n >= sizeof(src)) {
         failf("test source '%s' does not fit buffer", label);
@@ -660,7 +693,9 @@ static void test_branches(void)
         "  jmp done\n"
         "  mov rax, 1\n"
         "done:\n"
-        "  ret\n";
+        "  unsafe {\n"
+        "    ret\n"
+        "  }\n";
     expect_text("jmp-forward", src_jmp, b_jmp, sizeof(b_jmp));
 
     static const unsigned char b_loop[] = {
@@ -673,7 +708,9 @@ static void test_branches(void)
         "again:\n"
         "  dec rcx\n"
         "  jne again\n"
-        "  ret\n";
+        "  unsafe {\n"
+        "    ret\n"
+        "  }\n";
     expect_text("jne-backward", src_loop, b_loop, sizeof(b_loop));
 
     static const unsigned char b_call[] = {
@@ -681,10 +718,16 @@ static void test_branches(void)
     };
     const char *src_call =
         "section text\nglobal _start\n_start:\n"
-        "  call func\n"
-        "  ret\n"
+        "  unsafe {\n"
+        "    call func\n"
+        "  }\n"
+        "  unsafe {\n"
+        "    ret\n"
+        "  }\n"
         "func:\n"
-        "  ret\n";
+        "  unsafe {\n"
+        "    ret\n"
+        "  }\n";
     expect_text("call-local", src_call, b_call, sizeof(b_call));
 
     static const struct { const char *name; unsigned char op; } conds[] = {
@@ -696,7 +739,7 @@ static void test_branches(void)
         char src[256];
         snprintf(src, sizeof(src),
                  "section text\nglobal _start\n_start:\n"
-                 "  %s target\n  nop\ntarget:\n  ret\n", conds[i].name);
+                 "  %s target\n  nop\ntarget:\n  unsafe {\n    ret\n  }\n", conds[i].name);
         unsigned char want[8] = {0x0F, conds[i].op, 0x01, 0x00,
                                  0x00, 0x00, 0x90, 0xC3};
         char label[64];
@@ -772,7 +815,9 @@ static void test_elf_object(void)
         "global _start, exported\n"
         "extern ext_func\n"
         "helper:\n"
-        "    ret\n"
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n"
         "_start:\n"
         "    mov rax, qword [counter + 0]\n"
         "    unsafe {\n"
@@ -782,10 +827,14 @@ static void test_elf_object(void)
         "        mov byte [scratch + 3], 9\n"
         "    }\n"
         "    add qword [counter + 0], 1\n"
-        "    ret\n"
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n"
         "exported:\n"
         "    nop\n"
-        "    ret\n";
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n";
     write_src(src);
     char *out = join_path(g_work, "obj.o");
     RunResult r = run_rae5("-c", "-o", out, g_src_path, NULL);
@@ -974,7 +1023,9 @@ static void test_elf_no_rela(void)
         "global _start\n"
         "_start:\n"
         "    nop\n"
-        "    ret\n";
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n";
     write_src(src);
     char *out = join_path(g_work, "simple.o");
     RunResult r = run_rae5("-c", "-o", out, g_src_path, NULL);
@@ -1071,7 +1122,10 @@ static void test_linking(void)
         "extern helper\n"
         "_start:\n"
         "    mov rdi, 40\n"
+        "    extern STACK\n"
         "    unsafe {\n"
+        "        mov r11, STACK\n"
+        "        lea rsp, [r11 + 4080]\n"
         "        call helper\n"
         "    }\n"
         "    mov rdi, rax\n"
@@ -1081,6 +1135,8 @@ static void test_linking(void)
         "    }\n");
     write_text(h_src,
         "section text\n"
+        "stack STACK : 4096\n"
+        "global STACK\n"
         "global helper\n"
         "helper:\n"
         "    mov rax, rdi\n"
@@ -1163,7 +1219,9 @@ static void test_linking(void)
         "    unsafe {\n"
         "        call missing\n"
         "    }\n"
-        "    ret\n";
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n";
     write_src(unresolved);
     char *bad_exe = join_path(g_work, "badlink");
     RunResult r = run_rae5("-o", bad_exe, g_src_path, NULL, NULL);
@@ -1193,7 +1251,9 @@ static void test_flat_binary(void)
         "        lea rsi, [msg]\n"
         "        mov rdi, msg\n"
         "    }\n"
-        "    ret\n";
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n";
     write_src(src);
     char *out = join_path(g_work, "flat.bin");
     RunResult r = run_rae5("-f", "bin", "-o", out, g_src_path);
@@ -1236,7 +1296,7 @@ static void test_flat_binary(void)
     free(out);
 
     /* Simple text-only flat image is zero-padded to a 16-byte boundary. */
-    write_src("section text\nglobal _start\n_start:\n    nop\n    ret\n");
+    write_src("section text\nglobal _start\n_start:\n    nop\n    unsafe {\n        ret\n    }\n");
     out = join_path(g_work, "small.bin");
     r = run_rae5("-f", "bin", "-o", out, g_src_path);
     CHECK(r.exited && r.code == 0);
@@ -1262,7 +1322,9 @@ static void test_flat_binary(void)
         "    unsafe {\n"
         "        call ext\n"
         "    }\n"
-        "    ret\n");
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n");
     out = join_path(g_work, "badflat.bin");
     r = run_rae5("-f", "bin", "-o", out, g_src_path);
     CHECK_MSG(r.ran && r.exited && r.code == 1,
@@ -1283,7 +1345,9 @@ static void test_flat_binary(void)
         "    unsafe {\n"
         "        mov rax, msg\n"
         "    }\n"
-        "    ret\n");
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n");
     out = join_path(g_work, "abs.bin");
     r = run_rae5("-f", "bin", "-o", out, g_src_path);
     CHECK(r.exited && r.code == 0);
@@ -1345,7 +1409,9 @@ static void test_parser_ok(void)
         "    }\n"
         "    nop\n"
         "other:\n"
-        "    ret\n";
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n";
     expect_check_ok(src);
 }
 
@@ -1793,7 +1859,9 @@ static void test_cli(void)
         "global _start\n"
         "_start:\n"
         "    nop\n"
-        "    ret\n");
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n");
     r = run_rae_args((const char *const[]){src}, 1);
     CHECK_MSG(r.ran && r.exited && r.code == 0,
               "default link failed: %s", r.err ? r.err : "");
@@ -1815,7 +1883,7 @@ static void test_cli(void)
 
     /* Input without .rae gets suffix appended. */
     char *noext = join_path(g_work, "noext");
-    write_text(noext, "section text\n_start:\n    ret\n");
+    write_text(noext, "section text\n_start:\n    unsafe {\n        ret\n    }\n");
     r = run_rae_args((const char *const[]){noext, "-c"}, 2);
     CHECK(r.exited && r.code == 0);
     char *noext_obj = join_path(g_work, "noext.o");
@@ -2118,8 +2186,10 @@ static void test_runtime_control(void)
 
     expect_run("call-ret-frame",
         "section text\n"
+        "stack STACK : 4096\n"
         "global _start\n"
         "_start:\n"
+        "    lea rsp, [STACK + 4080]\n"
         "    mov rdi, 20\n"
         "    call add22\n"
         "    mov rdi, rax\n" EXIT_RDI_TAIL
@@ -2131,6 +2201,197 @@ static void test_runtime_control(void)
         "    pop rbp\n"
         "    ret\n",
         42, NULL);
+
+    /* Register preservation across a bounded push/pop. */
+    expect_run("stack-push-pop",
+        "section text\n"
+        "stack STACK : 4096\n"
+        "global _start\n"
+        "_start:\n"
+        "    lea rsp, [STACK + 4080]\n"
+        "    mov rax, 0x1234\n"
+        "    push rax\n"
+        "    mov rax, 999\n"
+        "    pop rax\n"
+        "    mov rdi, rax\n" EXIT_RDI_TAIL,
+        0x34, NULL);
+
+    /* Two levels of nested calls with frames. */
+    expect_run("stack-nested",
+        "section text\n"
+        "stack STACK : 4096\n"
+        "global _start\n"
+        "_start:\n"
+        "    lea rsp, [STACK + 4080]\n"
+        "    mov rdi, 1\n"
+        "    call level1\n"
+        "    mov rdi, rax\n" EXIT_RDI_TAIL
+        "level1:\n"
+        "    push rbp\n"
+        "    mov rbp, rsp\n"
+        "    call level2\n"
+        "    pop rbp\n"
+        "    ret\n"
+        "level2:\n"
+        "    mov rax, rdi\n"
+        "    add rax, 41\n"
+        "    ret\n",
+        42, NULL);
+
+    /* Valid dynamic stack-region access and read-back. */
+    expect_run("stack-dynamic-ok",
+        "section text\n"
+        "stack STACK : 1024\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov qword [STACK + 0], 42\n"
+        "    mov rcx, 0\n"
+        "    mov rax, qword [STACK + rcx*8 + 0]\n"
+        "    mov rdi, rax\n" EXIT_RDI_TAIL,
+        42, NULL);
+
+    /* Stack underflow on push traps before the invalid access. */
+    expect_trap("stack-underflow",
+        "section text\n"
+        "stack STACK : 1024\n"
+        "global _start\n"
+        "_start:\n"
+        "    lea rsp, [STACK + 0]\n"
+        "    push rax\n"
+        "    nop\n",
+        "stack");
+
+    /* Stack overflow while filling traps before writing below the base. */
+    expect_trap("stack-overflow",
+        "section text\n"
+        "stack STACK : 1024\n"
+        "global _start\n"
+        "_start:\n"
+        "    lea rsp, [STACK + 1008]\n"
+        "    mov rax, 0\n"
+        "    mov rcx, 200\n"
+        "loop:\n"
+        "    push rax\n"
+        "    dec rcx\n"
+        "    jnz loop\n"
+        "    nop\n",
+        "stack");
+
+    /* A call with a misaligned stack pointer traps. */
+    expect_trap("stack-misaligned-call",
+        "section text\n"
+        "stack STACK : 4096\n"
+        "global _start\n"
+        "_start:\n"
+        "    lea rsp, [STACK + 4088]\n"
+        "    call f\n"
+        "    nop\n"
+        "f:\n"
+        "    ret\n",
+        "alignment");
+
+    /* Dynamic out-of-bounds stack-region access traps at runtime. */
+    expect_trap("stack-dynamic-oob",
+        "section text\n"
+        "stack STACK : 1024\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov rcx, 200\n"
+        "    mov rax, qword [STACK + rcx*8 + 0]\n"
+        "    nop\n",
+        "trap");
+
+    /* Static out-of-bounds stack access is rejected at assembly time. */
+    expect_check_err(
+        "section text\n"
+        "stack STACK : 1024\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov rax, qword [STACK + 2000]\n",
+        "out of bounds");
+
+    /* Safe direct RSP modifications are rejected; the stack init lea is not. */
+    expect_check_err(
+        "section text\n"
+        "stack STACK : 1024\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov rsp, rax\n",
+        "requires unsafe");
+    expect_check_err(
+        "section text\n"
+        "stack STACK : 1024\n"
+        "global _start\n"
+        "_start:\n"
+        "    lea rsp, [rbx + 8]\n",
+        "requires unsafe");
+    expect_check_err(
+        "section text\n"
+        "stack STACK : 1024\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov esp, eax\n",
+        "requires unsafe");
+    expect_check_err(
+        "section text\n"
+        "stack STACK : 1024\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov sp, ax\n",
+        "requires unsafe");
+    expect_check_err(
+        "section text\n"
+        "stack STACK : 1024\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov spl, al\n",
+        "requires unsafe");
+
+    /* Safe stack operations require a declared stack. */
+    expect_check_err(
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    push rax\n",
+        "stack NAME : SIZE");
+
+    /* Invalid stack declarations are rejected. */
+    expect_check_err(
+        "section text\nstack STACK : 0\nglobal _start\n_start:\n nop\n",
+        "stack size");
+    expect_check_err(
+        "section text\nstack STACK : 100\nglobal _start\n_start:\n nop\n",
+        "stack size");
+    expect_check_err(
+        "section text\nstack STACK : (1 << 30) + 16\n"
+        "global _start\n_start:\n nop\n",
+        "stack size");
+    expect_check_err(
+        "section text\nstack A : 256\nstack B : 256\n"
+        "global _start\n_start:\n nop\n",
+        "multiple stack declarations");
+
+    /* Unsafe stack operations work without a bounded stack (OS stack). */
+    expect_run("unsafe-stack-no-decl",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov rax, 0x55\n"
+        "    unsafe {\n"
+        "        push rax\n"
+        "        pop rbx\n"
+        "        call leaf\n"
+        "    }\n"
+        "    mov rdi, rbx\n"
+        "    unsafe {\n"
+        "        mov rax, 60\n"
+        "        syscall\n"
+        "    }\n"
+        "leaf:\n"
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n",
+        0x55, NULL);
 
     expect_run("test-jz",
         "section text\nglobal _start\n_start:\n"
@@ -2567,7 +2828,9 @@ static void test_flat_branch(void)
         "    jmp target\n"
         "    nop\n"
         "target:\n"
-        "    ret\n");
+        "    unsafe {\n"
+        "        ret\n"
+        "    }\n");
     char *out = join_path(g_work, "branch.bin");
     RunResult r = run_rae_args(
         (const char *const[]){"-f", "bin", "-o", out, g_src_path}, 5);

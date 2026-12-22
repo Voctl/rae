@@ -378,7 +378,7 @@ static int plan_memory(Enc *e, const Instr *ins, const Operand *m, int width,
         mp->has_sym = 1;
         mp->region = s;
         if (is_lea) {
-            if (!ins->unsafe) {
+            if (!ins->unsafe && !s->is_stack) {
                 eerr(e, ins->line, "lea requires unsafe");
                 return 0;
             }
@@ -1182,6 +1182,172 @@ static void encode_lea(Enc *e, const Instr *ins)
     end_mem(e, &mp);
 }
 
+/* ---- bounded stack enforcement ---- */
+
+typedef struct {
+    int base;   /* scratch register holding the stack base address */
+    int end;    /* scratch register holding base + size */
+    int tmp;    /* scratch register for the access slot */
+} StackScratch;
+
+/* Find three scratch registers that do not overlap the instruction operands
+ * and are not rsp or rbp (frame pointers are meaningful). */
+static int pick_stack_regs(const Instr *ins, int regs[3])
+{
+    int used[16];
+    memset(used, 0, sizeof(used));
+    for (int i = 0; i < ins->nops; i++) {
+        const Operand *op = &ins->ops[i];
+        if (op->kind == OP_REG)
+            used[op->reg.reg->code] = 1;
+        if (op->kind == OP_MEM) {
+            if (op->mem_has_base)
+                used[op->mem_base.reg->code] = 1;
+            if (op->mem_has_index)
+                used[op->mem_index.reg->code] = 1;
+        }
+    }
+    static const int cand[] = {10, 11, 12, 13, 14, 15, 8, 9, 6, 7, 0, 1, 2, 3};
+    int n = 0;
+    for (size_t i = 0; i < sizeof(cand) / sizeof(cand[0]) && n < 3; i++) {
+        int r = cand[i];
+        if (r == 4 || r == 5 || used[r])
+            continue;
+        regs[n++] = r;
+    }
+    return n == 3 ? 3 : 0;
+}
+
+static int stack_symbol(Enc *e, const Instr *ins, Symbol **out)
+{
+    if (ins->unsafe)
+        return 1;
+    Program *p = e->p;
+    if (p->stack_count == 0) {
+        eerr(e, ins->line,
+             "safe stack operation requires a 'stack NAME : SIZE' declaration (or unsafe)");
+        return 0;
+    }
+    int idx = sym_find(&p->syms, p->stack_name);
+    if (idx < 0) {
+        eerr(e, ins->line, "declared stack '%s' is not defined", p->stack_name);
+        return 0;
+    }
+    Symbol *st = &p->syms.items[idx];
+    if (!st->is_stack) {
+        eerr(e, ins->line, "'%s' is not a stack region", p->stack_name);
+        return 0;
+    }
+    *out = st;
+    return 1;
+}
+
+/* Emit a bounds check for the 8-byte slot at rsp_orig + slot_delta, where
+ * rsp_orig is the stack pointer as it will be when the real instruction
+ * executes.  Three scratch registers and flags are saved on the stack (32
+ * bytes) and restored before the real instruction runs.  The room check
+ * guarantees those temporary pushes stay inside the declared bounds, and the
+ * slot check guarantees the real access does as well, so the instrumentation
+ * never touches memory outside the stack. */
+static int emit_stack_check(Enc *e, const Instr *ins, Symbol *st, int slot_delta,
+                            int need_align)
+{
+    int regs[3];
+    if (pick_stack_regs(ins, regs) != 3) {
+        eerr(e, ins->line,
+             "not enough scratch registers for stack bounds check (use unsafe)");
+        return 0;
+    }
+    int base = regs[0], end = regs[1], tmp = regs[2];
+    const char *sname = st->name;
+    uint64_t size = st->size;
+    int line = ins->line;
+
+    /* scratch1 = base, scratch2 = end - 8 (last valid slot start) */
+    put_rex_bits(e, 1, (base >> 3) & 1, 0, 0, 0);
+    put8(e, 0x8D); /* lea base, [rip + stack] */
+    put8(e, (unsigned)((base & 7) << 3) | 5);
+    uint64_t off = outb(e)->len;
+    put32(e, 0);
+    add_reloc(e, REL_PC32, off, sname, -4, line);
+
+    put_rex_bits(e, 1, (end >> 3) & 1, 0, (base >> 3) & 1, 0);
+    put8(e, 0x8D); /* lea end, [base + (size - 8)] */
+    put8(e, (unsigned)(0x80 | ((end & 7) << 3) | (base & 7)));
+    put32(e, (uint32_t)(size - 8));
+
+    /* Room check: rsp - 32 must be at least base (temporary saves). */
+    put_rex_bits(e, 1, (tmp >> 3) & 1, 0, 0, 0);
+    put8(e, 0x8B); /* mov tmp, rsp */
+    put8(e, (unsigned)(0xC0 | ((tmp & 7) << 3) | (4 & 7)));
+    put_rex_bits(e, 1, 0, 0, (tmp >> 3) & 1, 0);
+    put8(e, 0x81); /* sub tmp, 32 */
+    put8(e, (unsigned)(0xC0 | (5 << 3) | (tmp & 7)));
+    put32(e, 32);
+    put_rex_bits(e, 1, (base >> 3) & 1, 0, (tmp >> 3) & 1, 0);
+    put8(e, 0x39); /* cmp tmp, base */
+    put8(e, (unsigned)(0xC0 | ((base & 7) << 3) | (tmp & 7)));
+    int site_room = new_trap(e, line, "stack temporary overflow");
+    emit_trap_jump(e, site_room, 0x82); /* jb underflow */
+
+    /* Save scratch registers and flags. */
+    emit_push_reg(e, tmp);
+    emit_push_reg(e, end);
+    emit_push_reg(e, base);
+    put8(e, 0x9C); /* pushfq */
+
+    /* tmp = rsp + 32 (undo saves) + slot_delta */
+    put_rex_bits(e, 1, (tmp >> 3) & 1, 0, 0, 0);
+    put8(e, 0x8B); /* mov tmp, rsp */
+    put8(e, (unsigned)(0xC0 | ((tmp & 7) << 3) | (4 & 7)));
+    put_rex_bits(e, 1, 0, 0, (tmp >> 3) & 1, 0);
+    put8(e, 0x81); /* add tmp, 32 + slot_delta */
+    put8(e, (unsigned)(0xC0 | (0 << 3) | (tmp & 7)));
+    put32(e, (uint32_t)(32));
+
+    if (need_align) {
+        /* rsp_orig must be 16-byte aligned before the call. */
+        put_rex_bits(e, 1, 0, 0, (tmp >> 3) & 1, 0);
+        put8(e, 0x81); /* and tmp, 15 (group /4) */
+        put8(e, (unsigned)(0xC0 | (4 << 3) | (tmp & 7)));
+        put32(e, 15);
+        int site_align = new_trap(e, line, "stack alignment");
+        emit_trap_jump(e, site_align, 0x85); /* jnz misaligned */
+    }
+
+    /* tmp = rsp_orig + slot_delta (reload rsp_orig; the alignment test
+     * above may have clobbered tmp with the masked value). */
+    put_rex_bits(e, 1, (tmp >> 3) & 1, 0, 0, 0);
+    put8(e, 0x8B); /* mov tmp, rsp */
+    put8(e, (unsigned)(0xC0 | ((tmp & 7) << 3) | (4 & 7)));
+    put_rex_bits(e, 1, 0, 0, (tmp >> 3) & 1, 0);
+    put8(e, 0x81); /* add tmp, 32 */
+    put8(e, (unsigned)(0xC0 | (0 << 3) | (tmp & 7)));
+    put32(e, 32);
+    put_rex_bits(e, 1, 0, 0, (tmp >> 3) & 1, 0);
+    put8(e, 0x81); /* add tmp, slot_delta */
+    put8(e, (unsigned)(0xC0 | (0 << 3) | (tmp & 7)));
+    put32(e, (uint32_t)slot_delta);
+
+    int site_lo = new_trap(e, line, "stack underflow");
+    int site_hi = new_trap(e, line, "stack overflow");
+    put_rex_bits(e, 1, (base >> 3) & 1, 0, (tmp >> 3) & 1, 0);
+    put8(e, 0x39); /* cmp tmp, base (tmp - base) */
+    put8(e, (unsigned)(0xC0 | ((base & 7) << 3) | (tmp & 7)));
+    emit_trap_jump(e, site_lo, 0x82); /* jb underflow */
+    put_rex_bits(e, 1, (end >> 3) & 1, 0, (tmp >> 3) & 1, 0);
+    put8(e, 0x39); /* cmp tmp, end (tmp - end) */
+    put8(e, (unsigned)(0xC0 | ((end & 7) << 3) | (tmp & 7)));
+    emit_trap_jump(e, site_hi, 0x87); /* ja overflow */
+
+    /* Restore scratch registers and flags before the real instruction. */
+    put8(e, 0x9D); /* popfq */
+    emit_pop_reg(e, base);
+    emit_pop_reg(e, end);
+    emit_pop_reg(e, tmp);
+    return 1;
+}
+
 static void encode_push_pop(Enc *e, const Instr *ins, int is_push)
 {
     if (!need_nops(e, ins, 1))
@@ -1192,6 +1358,19 @@ static void encode_push_pop(Enc *e, const Instr *ins, int is_push)
              is_push ? "push" : "pop");
         return;
     }
+    if (ins->unsafe) {
+        if (is_push)
+            emit_push_reg(e, op->reg.reg->code);
+        else
+            emit_pop_reg(e, op->reg.reg->code);
+        return;
+    }
+    Symbol *st;
+    if (!stack_symbol(e, ins, &st))
+        return;
+    /* The operand slot is rsp-8 for push, rsp for pop. */
+    if (!emit_stack_check(e, ins, st, is_push ? -8 : 0, 0))
+        return;
     if (is_push)
         emit_push_reg(e, op->reg.reg->code);
     else
@@ -1274,6 +1453,23 @@ static void encode_branch(Enc *e, const Instr *ins, int cc_opcode)
     int is_call = ins->mn == MN_CALL;
     int is_jmp = ins->mn == MN_JMP;
     int conditional = !is_call && !is_jmp;
+    if (is_call && !ins->unsafe) {
+        int si = sym_find(&e->p->syms, t->sym);
+        if (si >= 0) {
+            Symbol *ts = &e->p->syms.items[si];
+            if (ts->kind == SYM_EXTERN && !ts->defined) {
+                eerr(e, ins->line,
+                     "call or jump to external symbol '%s' requires unsafe",
+                     t->sym);
+                return;
+            }
+        }
+        Symbol *st;
+        if (!stack_symbol(e, ins, &st))
+            return;
+        if (!emit_stack_check(e, ins, st, -8, 1))
+            return;
+    }
     if (is_jmp)
         put8(e, 0xE9);
     else if (is_call)
@@ -1292,6 +1488,13 @@ static void encode_simple(Enc *e, const Instr *ins)
 {
     if (!need_nops(e, ins, 0))
         return;
+    if (ins->mn == MN_RET && !ins->unsafe) {
+        Symbol *st;
+        if (!stack_symbol(e, ins, &st))
+            return;
+        if (!emit_stack_check(e, ins, st, 0, 0))
+            return;
+    }
     switch (ins->mn) {
     case MN_RET: put8(e, 0xC3); break;
     case MN_NOP: put8(e, 0x90); break;
@@ -1307,8 +1510,59 @@ static void encode_simple(Enc *e, const Instr *ins)
     }
 }
 
+/* In safe mode, the only permitted write to rsp is initializing it from a
+ * stack region base with a constant displacement.  Every other direct
+ * modification (mov/add/.../lea with a register or other base) requires
+ * unsafe, so the bounds checks above always observe a stack the program
+ * deliberately set up. */
+static int is_stack_init_lea(Enc *e, const Instr *ins)
+{
+    if (ins->mn != MN_LEA)
+        return 0;
+    const Operand *d = &ins->ops[0];
+    const Operand *s = &ins->ops[1];
+    if (d->kind != OP_REG || d->reg.reg->code != 4)
+        return 0;
+    if (s->kind != OP_MEM || s->mem_has_index || s->mem_has_base ||
+        !s->mem_has_sym)
+        return 0;
+    int si = sym_find(&e->p->syms, s->sym);
+    if (si < 0)
+        return 0;
+    return e->p->syms.items[si].is_stack;
+}
+
+static int writes_rsp(const Instr *ins)
+{
+    switch (ins->mn) {
+    case MN_MOV: case MN_MOVZX: case MN_MOVSX: case MN_LEA:
+    case MN_ADD: case MN_SUB: case MN_AND: case MN_OR: case MN_XOR:
+    case MN_IMUL: case MN_SHL: case MN_SHR: case MN_SAR:
+    case MN_INC: case MN_DEC: case MN_NEG: case MN_NOT:
+        break;
+    default:
+        return 0;
+    }
+    /* code 4 is the rsp register family (rsp/esp/sp/spl); any of them
+     * modifies the stack pointer. */
+    return ins->nops > 0 && ins->ops[0].kind == OP_REG &&
+           ins->ops[0].reg.reg->code == 4;
+}
+
+static void check_rsp_write(Enc *e, const Instr *ins)
+{
+    if (ins->unsafe || !writes_rsp(ins))
+        return;
+    if (is_stack_init_lea(e, ins))
+        return;
+    eerr(e, ins->line,
+         "direct rsp modification requires unsafe (initialize rsp with "
+         "lea rsp, [stack + offset] instead)");
+}
+
 static void encode_instr(Enc *e, const Instr *ins)
 {
+    check_rsp_write(e, ins);
     switch (ins->mn) {
     case MN_MOV: encode_mov(e, ins); break;
     case MN_MOVZX: encode_movx(e, ins, 0); break;

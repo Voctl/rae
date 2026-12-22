@@ -114,6 +114,47 @@ error. `unsafe` permits raw register-backed memory operands, `lea`, `syscall`,
 external calls/jumps and symbolic address immediates. It never disables
 region existence, static bounds, dynamic bounds or read-only checks.
 
+### Bounded stack
+
+A single bounded stack may be declared with:
+
+```
+stack NAME : SIZE
+```
+
+`SIZE` is a multiple of 16 in `[16, 1 GiB]`. The declaration creates a
+read-write `.bss` region of that size (16-byte aligned) and defines `NAME`
+as its base address. The programmer must initialize the stack pointer
+explicitly, for example `lea rsp, [NAME + SIZE - 16]`, before using the
+stack. RAE never initializes `rsp` or emits prologues.
+
+In safe mode, `push`, `pop`, `call` and `ret` are checked at runtime against
+the declared bounds before the memory access occurs. The check reserves 32
+bytes of the stack for scratch/flag temporaries (verified in bounds), then
+verifies the 8-byte slot the instruction will touch (the pushed/popped value
+or the return address) lies within `[NAME, NAME + SIZE - 8]`. `call` also
+requires `rsp` to be 16-byte aligned at the call site, per the System V AMD64
+ABI. Violation traps by writing a diagnostic to stderr and exiting with status
+71 before the invalid access. The three scratch registers and flags used by
+the check are saved to and restored from the bounded stack itself, so the
+instrumentation never touches memory outside the declared stack and preserves
+all registers and flags.
+
+Safe stack-relative accesses through `NAME` (static constant offsets or
+indexed dynamic forms) use the existing region bounds checks. Any direct
+write to the RSP register family (`rsp`, `esp`, `sp`, `spl`, e.g. `mov rsp,
+reg`, `mov esp, reg`, `mov spl, reg`) is rejected in safe mode and requires
+an `unsafe` block, except the stack-init `lea rsp, [NAME + constant]`. The
+only safe way to set `rsp` is that initialization. External calls/jumps and
+symbolic addresses still require `unsafe`.
+
+`unsafe` blocks bypass the stack runtime checks but not region existence or
+read-only rules. Cross-object linking of bounded stacks is not supported:
+each object's stack is private to that object, so a `call` into another
+object must run on a stack that object also knows (currently requires the
+caller to initialize `rsp` to the callee's stack, which the assembler does
+not do automatically).
+
 ## 3. Operands and memory syntax
 
 Registers are the 16 general registers in widths 64 (`rax`...`r15`), 32
