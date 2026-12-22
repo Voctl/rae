@@ -1,0 +1,6 @@
+/rae
+/rae-asan
+/src/*.o
+/tests/run_tests
+/tests/fuzz
+/tests/tmp/

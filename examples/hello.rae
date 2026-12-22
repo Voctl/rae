@@ -1,0 +1,19 @@
+; Write a message with the Linux write syscall, then exit 0.
+section rodata
+region msg : ro, 14 = "Hello, world!\n"
+
+section text
+global _start
+
+_start:
+    unsafe {
+        mov rax, 1          ; sys_write
+        mov rdi, 1          ; stdout
+        lea rsi, [msg]      ; region address, offset checked at assembly time
+        mov rdx, 14         ; length
+        syscall
+
+        mov rax, 60         ; sys_exit
+        mov rdi, 0
+        syscall
+    }

@@ -1,0 +1,23 @@
+; Sum 16 bytes with a runtime index. Every access is bounds-checked;
+; the program exits with the sum (136).
+section data
+region bytes : rw, 16 = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }
+
+section text
+global _start
+
+_start:
+    mov rax, 0              ; accumulator
+    mov rcx, 0              ; index
+loop:
+    movzx rdx, byte [bytes + rcx*1 + 0]
+    add rax, rdx
+    inc rcx
+    cmp rcx, 16
+    jb loop
+
+    mov rdi, rax
+    unsafe {
+        mov rax, 60
+        syscall
+    }

@@ -1,0 +1,18 @@
+; This program is safe to assemble, but traps at runtime (exit status 71)
+; because index 4 addresses byte 4 of a 4-byte region.
+section bss
+region buf : rw, 4
+
+section text
+global _start
+
+_start:
+    mov rcx, 4
+    movzx eax, byte [buf + rcx*1 + 0]
+
+    ; Fallback exit path for a non-trapping run (unreachable here).
+    unsafe {
+        mov rax, 60
+        xor rdi, rdi
+        syscall
+    }
