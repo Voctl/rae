@@ -727,11 +727,34 @@ static Operand parse_operand(Parser *p)
     return op;
 }
 
+/* Map a condition-code suffix to its 4-bit value, or -1. */
+static int cc_suffix(const char *s)
+{
+    static const struct { const char *name; int cc; } t[] = {
+        {"o", 0}, {"no", 1}, {"b", 2}, {"c", 2}, {"ae", 3}, {"nc", 3},
+        {"e", 4}, {"z", 4}, {"ne", 5}, {"nz", 5}, {"be", 6}, {"na", 6},
+        {"a", 7}, {"nb", 7}, {"s", 8}, {"ns", 9}, {"p", 10}, {"np", 11},
+        {"l", 12}, {"ge", 13}, {"le", 14}, {"g", 15},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+        if (strcmp(s, t[i].name) == 0)
+            return t[i].cc;
+    return -1;
+}
+
 static void parse_instruction(Parser *p)
 {
     Token *mt = cur(p);
     Mnemonic mn;
-    if (!lookup_mnemonic(mt->s, &mn)) {
+    int cc = -1;
+    size_t nlen = strlen(mt->s);
+    if (nlen > 3 && strncmp(mt->s, "set", 3) == 0 &&
+        (cc = cc_suffix(mt->s + 3)) >= 0) {
+        mn = MN_SETCC;
+    } else if (nlen > 4 && strncmp(mt->s, "cmov", 4) == 0 &&
+               (cc = cc_suffix(mt->s + 4)) >= 0) {
+        mn = MN_CMOVCC;
+    } else if (!lookup_mnemonic(mt->s, &mn)) {
         error_at(p->src, mt->line, mt->col, "unknown instruction '%s'", mt->s);
         skip_line(p);
         return;
@@ -740,6 +763,7 @@ static void parse_instruction(Parser *p)
     Instr ins;
     memset(&ins, 0, sizeof(ins));
     ins.mn = mn;
+    ins.cc = cc;
     ins.line = mt->line;
     ins.unsafe = p->unsafe_depth > 0;
     if (!at_line_end(p)) {

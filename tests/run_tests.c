@@ -2120,6 +2120,22 @@ static void test_rotates(void)
                     want, sizeof(want));
 }
 
+static void test_setcc_cmovcc(void)
+{
+    static const unsigned char want[] = {
+        0x0F, 0x94, 0xC0,             /* sete al */
+        0x40, 0x0F, 0x95, 0xC7,       /* setne dil (REX for 8-bit high) */
+        0x40, 0x0F, 0x9C, 0xC6,       /* setl sil */
+        0x0F, 0x4F, 0xC3,             /* cmovg eax, ebx */
+        0x0F, 0x4C, 0xCA,             /* cmovl ecx, edx */
+        0x48, 0x0F, 0x4F, 0xC3        /* cmovg rax, rbx */
+    };
+    check_text_body("setcc-cmovcc-enc",
+                    "sete al\nsetne dil\nsetl sil\n"
+                    "cmovg eax, ebx\ncmovl ecx, edx\ncmovg rax, rbx\n",
+                    want, sizeof(want));
+}
+
 static void test_runtime_control(void)
 {
     g_cur_test = "runtime-control";
@@ -2420,6 +2436,63 @@ static void test_runtime_control(void)
         "section text\nglobal _start\n_start:\n"
         "    rol qword [msg + 0], 1\n",
         "read-only");
+
+    /* cmovcc: conditional move taken and not taken. */
+    expect_run("cmov-taken",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov eax, 1\n"
+        "    mov ebx, 2\n"
+        "    cmp eax, ebx\n"
+        "    cmovl eax, ebx\n"
+        "    mov rdi, rax\n" EXIT_RDI_TAIL,
+        2, NULL);
+    expect_run("cmov-not-taken",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov eax, 5\n"
+        "    mov ebx, 2\n"
+        "    cmp eax, ebx\n"
+        "    cmovl eax, ebx\n"
+        "    mov rdi, rax\n" EXIT_RDI_TAIL,
+        5, NULL);
+
+    /* setcc writes from flags, including a memory destination. */
+    expect_run("setcc-mem",
+        "section bss\n"
+        "region buf : rw, 8\n"
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov eax, 1\n"
+        "    mov ebx, 2\n"
+        "    cmp eax, ebx\n"
+        "    setl byte [buf]\n"
+        "    movzx rdi, byte [buf]\n" EXIT_RDI_TAIL,
+        1, NULL);
+
+    /* setcc/cmovcc to a read-only region are rejected (write). */
+    expect_check_err(
+        "section rodata\nregion msg : ro, 8 = \"abcd\"\n"
+        "section text\nglobal _start\n_start:\n"
+        "    sete byte [msg + 0]\n",
+        "read-only");
+    expect_check_ok(
+        "section rodata\nregion msg : ro, 8 = \"abcd\"\n"
+        "section text\nglobal _start\n_start:\n"
+        "    cmovg eax, [msg + 0]\n");
+
+    /* Safe writes to the rsp family via setcc/cmovcc are rejected. */
+    expect_check_err(
+        "section text\nstack STACK : 1024\nglobal _start\n_start:\n"
+        "    sete spl\n",
+        "requires unsafe");
+    expect_check_err(
+        "section text\nstack STACK : 1024\nglobal _start\n_start:\n"
+        "    cmovg rsp, rax\n",
+        "requires unsafe");
 
     /* adc/sbb to a read-only region is rejected. */
     expect_check_err(
@@ -2964,6 +3037,7 @@ static void run_all_tests(void)
     RUN_TEST(test_runtime_io);
     RUN_TEST(test_adc_sbb);
     RUN_TEST(test_rotates);
+    RUN_TEST(test_setcc_cmovcc);
     RUN_TEST(test_runtime_control);
     RUN_TEST(test_runtime_alu);
     RUN_TEST(test_runtime_memory);

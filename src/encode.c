@@ -1551,6 +1551,7 @@ static int writes_rsp(const Instr *ins)
     case MN_ADD: case MN_ADC: case MN_SBB: case MN_SUB: case MN_AND: case MN_OR: case MN_XOR:
     case MN_IMUL: case MN_SHL: case MN_SHR: case MN_SAR:
     case MN_ROL: case MN_ROR: case MN_RCL: case MN_RCR:
+    case MN_SETCC: case MN_CMOVCC:
     case MN_INC: case MN_DEC: case MN_NEG: case MN_NOT:
         break;
     default:
@@ -1571,6 +1572,85 @@ static void check_rsp_write(Enc *e, const Instr *ins)
     eerr(e, ins->line,
          "direct rsp modification requires unsafe (initialize rsp with "
          "lea rsp, [stack + offset] instead)");
+}
+
+static void encode_setcc(Enc *e, const Instr *ins)
+{
+    if (!need_nops(e, ins, 1))
+        return;
+    const Operand *d = &ins->ops[0];
+    if (d->kind == OP_REG) {
+        if (d->reg.reg->width != 1) {
+            eerr(e, ins->line, "setcc destination must be an 8-bit register");
+            return;
+        }
+        int code = d->reg.reg->code;
+        put_rex_bits(e, 0, 0, 0, (code >> 3) & 1, code >= 4 && code <= 7);
+        put8(e, 0x0F);
+        put8(e, 0x90 + ins->cc);
+        put8(e, (unsigned)(0xC0 | (code & 7)));
+        return;
+    }
+    if (d->kind == OP_MEM) {
+        MemPlan mp;
+        if (!begin_mem(e, ins, d, 1, 1, 0, &mp))
+            return;
+        emit_rex_rm(e, 0, 0, d, &mp, 0);
+        put8(e, 0x0F);
+        put8(e, 0x90 + ins->cc);
+        emit_rm_operand(e, 0, d, &mp, ins->line);
+        end_mem(e, &mp);
+        return;
+    }
+    eerr(e, ins->line, "setcc destination must be a register or memory");
+}
+
+static void encode_cmovcc(Enc *e, const Instr *ins)
+{
+    if (!need_nops(e, ins, 2))
+        return;
+    const Operand *d = &ins->ops[0];
+    const Operand *s = &ins->ops[1];
+    if (d->kind != OP_REG) {
+        eerr(e, ins->line, "cmovcc destination must be a register");
+        return;
+    }
+    int w = d->reg.reg->width;
+    if (w != 2 && w != 4 && w != 8) {
+        eerr(e, ins->line, "cmovcc width must be 16, 32 or 64 bits");
+        return;
+    }
+    int dcode = d->reg.reg->code;
+    if (s->kind == OP_REG) {
+        if (s->reg.reg->width != w) {
+            eerr(e, ins->line, "operand widths differ (%d and %d bytes)", w,
+                 s->reg.reg->width);
+            return;
+        }
+        int scode = s->reg.reg->code;
+        put_prefix_width(e, w);
+        emit_rex_rm(e, w == 8, dcode, s, NULL,
+                    op_reg_force(d) || op_reg_force(s));
+        put8(e, 0x0F);
+        put8(e, 0x40 + ins->cc);
+        put8(e, (unsigned)(0xC0 | ((dcode & 7) << 3) | (scode & 7)));
+        return;
+    }
+    if (s->kind == OP_MEM) {
+        if (!mem_matches(e, s, w, ins->line))
+            return;
+        MemPlan mp;
+        if (!begin_mem(e, ins, s, w, 0, 0, &mp))
+            return;
+        put_prefix_width(e, w);
+        emit_rex_rm(e, w == 8, dcode, s, &mp, op_reg_force(d));
+        put8(e, 0x0F);
+        put8(e, 0x40 + ins->cc);
+        emit_rm_operand(e, dcode, s, &mp, ins->line);
+        end_mem(e, &mp);
+        return;
+    }
+    eerr(e, ins->line, "invalid cmovcc source operand");
 }
 
 static void encode_instr(Enc *e, const Instr *ins)
@@ -1596,6 +1676,8 @@ static void encode_instr(Enc *e, const Instr *ins)
     case MN_ROL: case MN_ROR: case MN_RCL: case MN_RCR:
         encode_shift(e, ins);
         break;
+    case MN_SETCC: encode_setcc(e, ins); break;
+    case MN_CMOVCC: encode_cmovcc(e, ins); break;
     case MN_JMP: encode_branch(e, ins, 0); break;
     case MN_CALL: encode_branch(e, ins, 0); break;
     case MN_JE: encode_branch(e, ins, 0x84); break;

@@ -170,6 +170,8 @@ typedef enum {
     MN_ROR,
     MN_RCL,
     MN_RCR,
+    MN_SETCC,
+    MN_CMOVCC,
     MN_JMP,
     MN_CALL,
     MN_JE,
@@ -191,6 +193,7 @@ int lookup_mnemonic(const char *name, Mnemonic *out);
 
 typedef struct {
     Mnemonic mn;
+    int cc;         /* condition code for SETcc/CMOVcc */
     int line;
     int unsafe;
     int nops;
