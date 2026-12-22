@@ -64,6 +64,8 @@ static const MnEntry mn_table[] = {
     {"je", MN_JE}, {"jz", MN_JE}, {"jne", MN_JNE}, {"jnz", MN_JNE},
     {"jl", MN_JL}, {"jle", MN_JLE}, {"jg", MN_JG}, {"jge", MN_JGE},
     {"jb", MN_JB}, {"jbe", MN_JBE}, {"ja", MN_JA}, {"jae", MN_JAE},
+    {"bt", MN_BT}, {"bts", MN_BTS}, {"btr", MN_BTR}, {"btc", MN_BTC},
+    {"bsf", MN_BSF}, {"bsr", MN_BSR}, {"bswap", MN_BSWAP},
     {"ret", MN_RET}, {"syscall", MN_SYSCALL}, {"nop", MN_NOP},
     {NULL, MN_NOP}
 };
@@ -1552,6 +1554,7 @@ static int writes_rsp(const Instr *ins)
     case MN_IMUL: case MN_SHL: case MN_SHR: case MN_SAR:
     case MN_ROL: case MN_ROR: case MN_RCL: case MN_RCR:
     case MN_SETCC: case MN_CMOVCC:
+    case MN_BSF: case MN_BSR: case MN_BSWAP: case MN_BTS: case MN_BTR: case MN_BTC:
     case MN_INC: case MN_DEC: case MN_NEG: case MN_NOT:
         break;
     default:
@@ -1653,6 +1656,153 @@ static void encode_cmovcc(Enc *e, const Instr *ins)
     eerr(e, ins->line, "invalid cmovcc source operand");
 }
 
+static void encode_bs(Enc *e, const Instr *ins, int opcode)
+{
+    if (!need_nops(e, ins, 2))
+        return;
+    const Operand *d = &ins->ops[0];
+    const Operand *s = &ins->ops[1];
+    if (d->kind != OP_REG) {
+        eerr(e, ins->line, "bsf/bsr destination must be a register");
+        return;
+    }
+    int w = d->reg.reg->width;
+    if (w != 2 && w != 4 && w != 8) {
+        eerr(e, ins->line, "bsf/bsr width must be 16, 32 or 64 bits");
+        return;
+    }
+    int dcode = d->reg.reg->code;
+    if (s->kind == OP_REG) {
+        if (s->reg.reg->width != w) {
+            eerr(e, ins->line, "operand widths differ (%d and %d bytes)", w,
+                 s->reg.reg->width);
+            return;
+        }
+        int scode = s->reg.reg->code;
+        put_prefix_width(e, w);
+        emit_rex_rm(e, w == 8, dcode, s, NULL,
+                    op_reg_force(d) || op_reg_force(s));
+        put8(e, 0x0F);
+        put8(e, opcode);
+        put8(e, (unsigned)(0xC0 | ((dcode & 7) << 3) | (scode & 7)));
+        return;
+    }
+    if (s->kind == OP_MEM) {
+        if (!mem_matches(e, s, w, ins->line))
+            return;
+        MemPlan mp;
+        if (!begin_mem(e, ins, s, w, 0, 0, &mp))
+            return;
+        put_prefix_width(e, w);
+        emit_rex_rm(e, w == 8, dcode, s, &mp, op_reg_force(d));
+        put8(e, 0x0F);
+        put8(e, opcode);
+        emit_rm_operand(e, dcode, s, &mp, ins->line);
+        end_mem(e, &mp);
+        return;
+    }
+    eerr(e, ins->line, "invalid bsf/bsr source operand");
+}
+
+static void encode_bswap(Enc *e, const Instr *ins)
+{
+    if (!need_nops(e, ins, 1))
+        return;
+    const Operand *d = &ins->ops[0];
+    if (d->kind != OP_REG) {
+        eerr(e, ins->line, "bswap operand must be a register");
+        return;
+    }
+    int w = d->reg.reg->width;
+    if (w != 4 && w != 8) {
+        eerr(e, ins->line, "bswap width must be 32 or 64 bits");
+        return;
+    }
+    int code = d->reg.reg->code;
+    put_rex_bits(e, w == 8, 0, 0, (code >> 3) & 1, 0);
+    put8(e, 0x0F);
+    put8(e, 0xC8 | (code & 7));
+}
+
+static void encode_bit(Enc *e, const Instr *ins, int kind)
+{
+    if (!need_nops(e, ins, 2))
+        return;
+    const Operand *d = &ins->ops[0];
+    const Operand *s = &ins->ops[1];
+    int w;
+    if (d->kind == OP_REG)
+        w = d->reg.reg->width;
+    else if (d->kind == OP_MEM) {
+        if (d->mem_size == 0) {
+            eerr(e, ins->line,
+                 "bit operation memory operand requires an explicit size");
+            return;
+        }
+        w = d->mem_size;
+    } else {
+        eerr(e, ins->line, "bit operation first operand must be a register or memory");
+        return;
+    }
+    if (w < 1 || w > 8) {
+        eerr(e, ins->line, "invalid bit operation width");
+        return;
+    }
+    int write = (kind != MN_BT); /* bt reads; bts/btr/btc are read-modify-write */
+    if (s->kind == OP_IMM) {
+        if (kind == MN_BT) {
+            eerr(e, ins->line, "bt requires a register bit offset, not an immediate");
+            return;
+        }
+        if (s->imm > 255) {
+            eerr(e, ins->line, "bit offset immediate out of range (0..255)");
+            return;
+        }
+        int regfield = kind == MN_BTS ? 5 : kind == MN_BTR ? 6 : 7;
+        MemPlan mp;
+        int has = 0;
+        if (d->kind == OP_MEM) {
+            if (!begin_mem(e, ins, d, w, write, 0, &mp))
+                return;
+            has = 1;
+        }
+        put_prefix_width(e, w);
+        emit_rex_rm(e, w == 8, regfield, d, has ? &mp : NULL, 0);
+        put8(e, 0x0F);
+        put8(e, 0xBA);
+        emit_rm_operand(e, regfield, d, has ? &mp : NULL, ins->line);
+        put8(e, (unsigned)s->imm);
+        if (has)
+            end_mem(e, &mp);
+        return;
+    }
+    if (s->kind != OP_REG) {
+        eerr(e, ins->line, "bit offset must be a register or immediate");
+        return;
+    }
+    int bitcode = s->reg.reg->code;
+    int opcode = kind == MN_BT ? 0xA3 : kind == MN_BTS ? 0xAB
+               : kind == MN_BTR ? 0xB3 : 0xBB;
+    MemPlan mp;
+    int has = 0;
+    if (d->kind == OP_MEM) {
+        if (!begin_mem(e, ins, d, w, write, 0, &mp))
+            return;
+        has = 1;
+    }
+    put_prefix_width(e, w);
+    emit_rex_rm(e, w == 8, bitcode, d, has ? &mp : NULL, op_reg_force(s));
+    put8(e, 0x0F);
+    put8(e, opcode);
+    if (has)
+        emit_rm_operand(e, bitcode, d, &mp, ins->line);
+    else
+        put8(e, (unsigned)(0xC0 | ((bitcode & 7) << 3) |
+                          (d->reg.reg->code & 7)));
+    if (has)
+        end_mem(e, &mp);
+}
+
 static void encode_instr(Enc *e, const Instr *ins)
 {
     check_rsp_write(e, ins);
@@ -1678,6 +1828,13 @@ static void encode_instr(Enc *e, const Instr *ins)
         break;
     case MN_SETCC: encode_setcc(e, ins); break;
     case MN_CMOVCC: encode_cmovcc(e, ins); break;
+    case MN_BSF: encode_bs(e, ins, 0xBC); break;
+    case MN_BSR: encode_bs(e, ins, 0xBD); break;
+    case MN_BSWAP: encode_bswap(e, ins); break;
+    case MN_BT: encode_bit(e, ins, MN_BT); break;
+    case MN_BTS: encode_bit(e, ins, MN_BTS); break;
+    case MN_BTR: encode_bit(e, ins, MN_BTR); break;
+    case MN_BTC: encode_bit(e, ins, MN_BTC); break;
     case MN_JMP: encode_branch(e, ins, 0); break;
     case MN_CALL: encode_branch(e, ins, 0); break;
     case MN_JE: encode_branch(e, ins, 0x84); break;

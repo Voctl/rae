@@ -2136,6 +2136,24 @@ static void test_setcc_cmovcc(void)
                     want, sizeof(want));
 }
 
+static void test_bitops(void)
+{
+    static const unsigned char want[] = {
+        0x0F, 0xBC, 0xC3,             /* bsf eax, ebx */
+        0x0F, 0xBD, 0xCA,             /* bsr ecx, edx */
+        0x41, 0x0F, 0xC8,             /* bswap r8d */
+        0x48, 0x0F, 0xC8,             /* bswap rax */
+        0x0F, 0xA3, 0xD8,             /* bt eax, ebx */
+        0x0F, 0xAB, 0xC8,             /* bts eax, ecx */
+        0x0F, 0xB3, 0xC8,             /* btr eax, ecx */
+        0x0F, 0xBB, 0xC8              /* btc eax, ecx */
+    };
+    check_text_body("bitops-enc",
+                    "bsf eax, ebx\nbsr ecx, edx\nbswap r8d\nbswap rax\n"
+                    "bt eax, ebx\nbts eax, ecx\nbtr eax, ecx\nbtc eax, ecx\n",
+                    want, sizeof(want));
+}
+
 static void test_runtime_control(void)
 {
     g_cur_test = "runtime-control";
@@ -2492,6 +2510,65 @@ static void test_runtime_control(void)
     expect_check_err(
         "section text\nstack STACK : 1024\nglobal _start\n_start:\n"
         "    cmovg rsp, rax\n",
+        "requires unsafe");
+
+    /* bsf/bsr/bswap behavior. */
+    expect_run("bsf-basic",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov ebx, 8\n"
+        "    bsf eax, ebx\n"
+        "    mov rdi, rax\n" EXIT_RDI_TAIL,
+        3, NULL);
+    expect_run("bit-set-clear",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov eax, 0\n"
+        "    bts eax, 5\n"
+        "    btc eax, 5\n"
+        "    bts eax, 7\n"
+        "    mov edi, eax\n" EXIT_RDI_TAIL,
+        0x80, NULL);
+    expect_run("bt-carry",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov eax, 0x80\n"
+        "    xor ecx, ecx\n"
+        "    mov ecx, 7\n"
+        "    bt eax, ecx\n"
+        "    setc cl\n"
+        "    mov edi, ecx\n" EXIT_RDI_TAIL,
+        1, NULL);
+    expect_run("bt-no-carry",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov eax, 1\n"
+        "    xor ecx, ecx\n"
+        "    mov ecx, 7\n"
+        "    bt eax, ecx\n"
+        "    setc cl\n"
+        "    mov edi, ecx\n" EXIT_RDI_TAIL,
+        0, NULL);
+
+    /* bts/btr/btc to a read-only region are rejected (RMW); bt is a read. */
+    expect_check_err(
+        "section rodata\nregion msg : ro, 8 = \"abcd\"\n"
+        "section text\nglobal _start\n_start:\n"
+        "    bts qword [msg + 0], 0\n",
+        "read-only");
+    expect_check_ok(
+        "section rodata\nregion msg : ro, 8 = \"abcd\"\n"
+        "section text\nglobal _start\n_start:\n"
+        "    bt qword [msg + 0], rax\n");
+
+    /* Safe writes to the rsp family via bts/btr/btc are rejected. */
+    expect_check_err(
+        "section text\nstack STACK : 1024\nglobal _start\n_start:\n"
+        "    bts rsp, 0\n",
         "requires unsafe");
 
     /* adc/sbb to a read-only region is rejected. */
@@ -3038,6 +3115,7 @@ static void run_all_tests(void)
     RUN_TEST(test_adc_sbb);
     RUN_TEST(test_rotates);
     RUN_TEST(test_setcc_cmovcc);
+    RUN_TEST(test_bitops);
     RUN_TEST(test_runtime_control);
     RUN_TEST(test_runtime_alu);
     RUN_TEST(test_runtime_memory);
