@@ -57,7 +57,7 @@ static const MnEntry mn_table[] = {
     {"add", MN_ADD}, {"adc", MN_ADC}, {"sbb", MN_SBB}, {"sub", MN_SUB}, {"and", MN_AND}, {"or", MN_OR},
     {"xor", MN_XOR}, {"cmp", MN_CMP}, {"test", MN_TEST},
     {"inc", MN_INC}, {"dec", MN_DEC}, {"neg", MN_NEG}, {"not", MN_NOT},
-    {"imul", MN_IMUL},
+    {"imul", MN_IMUL}, {"mul", MN_MUL}, {"div", MN_DIV}, {"idiv", MN_IDIV},
     {"shl", MN_SHL}, {"sal", MN_SHL}, {"shr", MN_SHR}, {"sar", MN_SAR},
     {"rol", MN_ROL}, {"ror", MN_ROR}, {"rcl", MN_RCL}, {"rcr", MN_RCR},
     {"jmp", MN_JMP}, {"call", MN_CALL},
@@ -1803,6 +1803,47 @@ static void encode_bit(Enc *e, const Instr *ins, int kind)
         end_mem(e, &mp);
 }
 
+static void encode_mul_div(Enc *e, const Instr *ins, int regfield)
+{
+    if (!need_nops(e, ins, 1))
+        return;
+    const Operand *o = &ins->ops[0];
+    int w;
+    if (o->kind == OP_REG)
+        w = o->reg.reg->width;
+    else if (o->kind == OP_MEM) {
+        if (o->mem_size == 0) {
+            eerr(e, ins->line,
+                 "mul/div memory operand requires an explicit size");
+            return;
+        }
+        w = o->mem_size;
+    } else {
+        eerr(e, ins->line, "operand must be a register or memory");
+        return;
+    }
+    if (w != 2 && w != 4 && w != 8) {
+        eerr(e, ins->line, "operand width must be 16, 32 or 64 bits");
+        return;
+    }
+    if (o->kind == OP_REG) {
+        int code = o->reg.reg->code;
+        put_prefix_width(e, w);
+        put_rex_bits(e, w == 8, 0, 0, (code >> 3) & 1, 0);
+        put8(e, 0xF7);
+        put8(e, (unsigned)(0xC0 | ((regfield & 7) << 3) | (code & 7)));
+        return;
+    }
+    MemPlan mp;
+    if (!begin_mem(e, ins, o, w, 0, 0, &mp))
+        return; /* reads the operand; writes rdx:rax implicitly */
+    put_prefix_width(e, w);
+    emit_rex_rm(e, w == 8, regfield, o, &mp, 0);
+    put8(e, 0xF7);
+    emit_rm_operand(e, regfield, o, &mp, ins->line);
+    end_mem(e, &mp);
+}
+
 static void encode_instr(Enc *e, const Instr *ins)
 {
     check_rsp_write(e, ins);
@@ -1821,7 +1862,15 @@ static void encode_instr(Enc *e, const Instr *ins)
     case MN_INC: case MN_DEC: case MN_NEG: case MN_NOT:
         encode_unary(e, ins);
         break;
-    case MN_IMUL: encode_imul(e, ins); break;
+    case MN_IMUL:
+        if (ins->nops == 1)
+            encode_mul_div(e, ins, 5); /* one-operand imul: rdx:rax */
+        else
+            encode_imul(e, ins);
+        break;
+    case MN_MUL: encode_mul_div(e, ins, 4); break;
+    case MN_DIV: encode_mul_div(e, ins, 6); break;
+    case MN_IDIV: encode_mul_div(e, ins, 7); break;
     case MN_SHL: case MN_SHR: case MN_SAR:
     case MN_ROL: case MN_ROR: case MN_RCL: case MN_RCR:
         encode_shift(e, ins);

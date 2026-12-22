@@ -2154,6 +2154,22 @@ static void test_bitops(void)
                     want, sizeof(want));
 }
 
+static void test_muldiv(void)
+{
+    static const unsigned char want[] = {
+        0xF7, 0xE0,             /* mul eax */
+        0xF7, 0xE8,             /* imul eax (one-operand) */
+        0xF7, 0xF0,             /* div eax */
+        0xF7, 0xF8,             /* idiv eax */
+        0x48, 0xF7, 0xE0,       /* mul rax */
+        0x48, 0xF7, 0xE8        /* imul rax (one-operand) */
+    };
+    check_text_body("muldiv-enc",
+                    "mul eax\nimul eax\ndiv eax\nidiv eax\n"
+                    "mul rax\nimul rax\n",
+                    want, sizeof(want));
+}
+
 static void test_runtime_control(void)
 {
     g_cur_test = "runtime-control";
@@ -2511,6 +2527,52 @@ static void test_runtime_control(void)
         "section text\nstack STACK : 1024\nglobal _start\n_start:\n"
         "    cmovg rsp, rax\n",
         "requires unsafe");
+
+    /* mul/imul/div/idiv runtime behavior (implicit rdx:rax). */
+    expect_run("mul-runtime",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov rax, 6\n"
+        "    mov rbx, 7\n"
+        "    mul rbx\n"
+        "    mov edi, eax\n" EXIT_RDI_TAIL,
+        42, NULL);
+    expect_run("imul1-runtime",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov rax, 6\n"
+        "    mov rbx, 7\n"
+        "    imul rbx\n"
+        "    mov edi, eax\n" EXIT_RDI_TAIL,
+        42, NULL);
+    expect_run("div-runtime",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov rax, 100\n"
+        "    xor rdx, rdx\n"
+        "    mov rbx, 7\n"
+        "    div rbx\n"
+        "    mov edi, eax\n" EXIT_RDI_TAIL,
+        14, NULL);
+    expect_run("idiv-runtime",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov eax, -100\n"
+        "    mov edx, -1\n"
+        "    mov ebx, 7\n"
+        "    idiv ebx\n"
+        "    mov edi, eax\n" EXIT_RDI_TAIL,
+        0xF2, NULL);
+
+    /* mul/div with a memory operand are reads, so read-only is allowed. */
+    expect_check_ok(
+        "section rodata\nregion msg : ro, 8 = \"abcd\"\n"
+        "section text\nglobal _start\n_start:\n"
+        "    mul qword [msg + 0]\n");
 
     /* bsf/bsr/bswap behavior. */
     expect_run("bsf-basic",
@@ -3116,6 +3178,7 @@ static void run_all_tests(void)
     RUN_TEST(test_rotates);
     RUN_TEST(test_setcc_cmovcc);
     RUN_TEST(test_bitops);
+    RUN_TEST(test_muldiv);
     RUN_TEST(test_runtime_control);
     RUN_TEST(test_runtime_alu);
     RUN_TEST(test_runtime_memory);
