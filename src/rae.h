@@ -150,6 +150,8 @@ typedef enum {
     MN_PUSH,
     MN_POP,
     MN_ADD,
+    MN_ADC,
+    MN_SBB,
     MN_SUB,
     MN_AND,
     MN_OR,

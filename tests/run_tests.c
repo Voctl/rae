@@ -2087,6 +2087,21 @@ static void test_runtime_io(void)
         101, NULL);
 }
 
+static void test_adc_sbb(void)
+{
+    static const unsigned char want[] = {
+        0x80, 0xD0, 0x02,             /* adc al, 2 */
+        0x80, 0xD8, 0x03,             /* sbb al, 3 */
+        0x11, 0xD8,                   /* adc eax, ebx */
+        0x19, 0xD8,                   /* sbb eax, ebx */
+        0x81, 0xD0, 0x78, 0x56, 0x34, 0x12 /* adc eax, 0x12345678 */
+    };
+    check_text_body("adc-sbb-enc",
+                    "adc al, 2\nsbb al, 3\nadc eax, ebx\n"
+                    "sbb eax, ebx\nadc eax, 0x12345678\n",
+                    want, sizeof(want));
+}
+
 static void test_runtime_control(void)
 {
     g_cur_test = "runtime-control";
@@ -2346,6 +2361,34 @@ static void test_runtime_control(void)
         "_start:\n"
         "    mov spl, al\n",
         "requires unsafe");
+
+    /* adc/sbb: carry and borrow semantics. */
+    expect_run("adc-carry",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov rax, -1\n"
+        "    add rax, 1\n"
+        "    adc rax, 0\n"
+        "    mov rdi, rax\n" EXIT_RDI_TAIL,
+        1, NULL);
+    expect_run("sbb-borrow",
+        "section text\n"
+        "global _start\n"
+        "_start:\n"
+        "    mov rax, 0\n"
+        "    mov rbx, 1\n"
+        "    sub rax, rbx\n"
+        "    sbb rax, 0\n"
+        "    mov rdi, rax\n" EXIT_RDI_TAIL,
+        0xFE, NULL);
+
+    /* adc/sbb to a read-only region is rejected. */
+    expect_check_err(
+        "section rodata\nregion msg : ro, 8 = \"abcd\"\n"
+        "section text\nglobal _start\n_start:\n"
+        "    adc qword [msg + 0], rax\n",
+        "read-only");
 
     /* Safe stack operations require a declared stack. */
     expect_check_err(
@@ -2881,6 +2924,7 @@ static void run_all_tests(void)
     RUN_TEST(test_diagnostics_format);
     RUN_TEST(test_cli);
     RUN_TEST(test_runtime_io);
+    RUN_TEST(test_adc_sbb);
     RUN_TEST(test_runtime_control);
     RUN_TEST(test_runtime_alu);
     RUN_TEST(test_runtime_memory);

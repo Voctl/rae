@@ -54,7 +54,7 @@ typedef struct {
 static const MnEntry mn_table[] = {
     {"mov", MN_MOV}, {"movzx", MN_MOVZX}, {"movsx", MN_MOVSX},
     {"lea", MN_LEA}, {"push", MN_PUSH}, {"pop", MN_POP},
-    {"add", MN_ADD}, {"sub", MN_SUB}, {"and", MN_AND}, {"or", MN_OR},
+    {"add", MN_ADD}, {"adc", MN_ADC}, {"sbb", MN_SBB}, {"sub", MN_SUB}, {"and", MN_AND}, {"or", MN_OR},
     {"xor", MN_XOR}, {"cmp", MN_CMP}, {"test", MN_TEST},
     {"inc", MN_INC}, {"dec", MN_DEC}, {"neg", MN_NEG}, {"not", MN_NOT},
     {"imul", MN_IMUL},
@@ -776,6 +776,8 @@ static int alu_info(Mnemonic mn, AluInfo *ai)
     case MN_ADD: *ai = (AluInfo){0x00, 0x02, 0x01, 0x03, 0}; return 1;
     case MN_OR:  *ai = (AluInfo){0x08, 0x0A, 0x09, 0x0B, 1}; return 1;
     case MN_AND: *ai = (AluInfo){0x20, 0x22, 0x21, 0x23, 4}; return 1;
+    case MN_ADC: *ai = (AluInfo){0x10, 0x12, 0x11, 0x13, 2}; return 1;
+    case MN_SBB: *ai = (AluInfo){0x18, 0x1A, 0x19, 0x1B, 3}; return 1;
     case MN_SUB: *ai = (AluInfo){0x28, 0x2A, 0x29, 0x2B, 5}; return 1;
     case MN_XOR: *ai = (AluInfo){0x30, 0x32, 0x31, 0x33, 6}; return 1;
     case MN_CMP: *ai = (AluInfo){0x38, 0x3A, 0x39, 0x3B, 7}; return 1;
@@ -1536,7 +1538,7 @@ static int writes_rsp(const Instr *ins)
 {
     switch (ins->mn) {
     case MN_MOV: case MN_MOVZX: case MN_MOVSX: case MN_LEA:
-    case MN_ADD: case MN_SUB: case MN_AND: case MN_OR: case MN_XOR:
+    case MN_ADD: case MN_ADC: case MN_SBB: case MN_SUB: case MN_AND: case MN_OR: case MN_XOR:
     case MN_IMUL: case MN_SHL: case MN_SHR: case MN_SAR:
     case MN_INC: case MN_DEC: case MN_NEG: case MN_NOT:
         break;
@@ -1570,7 +1572,7 @@ static void encode_instr(Enc *e, const Instr *ins)
     case MN_LEA: encode_lea(e, ins); break;
     case MN_PUSH: encode_push_pop(e, ins, 1); break;
     case MN_POP: encode_push_pop(e, ins, 0); break;
-    case MN_ADD: case MN_SUB: case MN_AND: case MN_OR:
+    case MN_ADD: case MN_ADC: case MN_SBB: case MN_SUB: case MN_AND: case MN_OR:
     case MN_XOR: case MN_CMP:
         encode_alu(e, ins);
         break;
