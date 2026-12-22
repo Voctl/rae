@@ -59,6 +59,7 @@ static const MnEntry mn_table[] = {
     {"inc", MN_INC}, {"dec", MN_DEC}, {"neg", MN_NEG}, {"not", MN_NOT},
     {"imul", MN_IMUL},
     {"shl", MN_SHL}, {"sal", MN_SHL}, {"shr", MN_SHR}, {"sar", MN_SAR},
+    {"rol", MN_ROL}, {"ror", MN_ROR}, {"rcl", MN_RCL}, {"rcr", MN_RCR},
     {"jmp", MN_JMP}, {"call", MN_CALL},
     {"je", MN_JE}, {"jz", MN_JE}, {"jne", MN_JNE}, {"jnz", MN_JNE},
     {"jl", MN_JL}, {"jle", MN_JLE}, {"jg", MN_JG}, {"jge", MN_JGE},
@@ -1399,7 +1400,16 @@ static void encode_shift(Enc *e, const Instr *ins)
         eerr(e, ins->line, "invalid destination operand for shift");
         return;
     }
-    int digit = ins->mn == MN_SHL ? 4 : (ins->mn == MN_SHR ? 5 : 7);
+    int digit;
+    switch (ins->mn) {
+    case MN_ROL: digit = 0; break;
+    case MN_ROR: digit = 1; break;
+    case MN_RCL: digit = 2; break;
+    case MN_RCR: digit = 3; break;
+    case MN_SHL: digit = 4; break;
+    case MN_SHR: digit = 5; break;
+    default: digit = 7; break; /* SAR */
+    }
     int by_cl = 0;
     uint64_t count = 0;
     if (s->kind == OP_IMM) {
@@ -1540,6 +1550,7 @@ static int writes_rsp(const Instr *ins)
     case MN_MOV: case MN_MOVZX: case MN_MOVSX: case MN_LEA:
     case MN_ADD: case MN_ADC: case MN_SBB: case MN_SUB: case MN_AND: case MN_OR: case MN_XOR:
     case MN_IMUL: case MN_SHL: case MN_SHR: case MN_SAR:
+    case MN_ROL: case MN_ROR: case MN_RCL: case MN_RCR:
     case MN_INC: case MN_DEC: case MN_NEG: case MN_NOT:
         break;
     default:
@@ -1582,6 +1593,7 @@ static void encode_instr(Enc *e, const Instr *ins)
         break;
     case MN_IMUL: encode_imul(e, ins); break;
     case MN_SHL: case MN_SHR: case MN_SAR:
+    case MN_ROL: case MN_ROR: case MN_RCL: case MN_RCR:
         encode_shift(e, ins);
         break;
     case MN_JMP: encode_branch(e, ins, 0); break;
