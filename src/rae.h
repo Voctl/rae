@@ -182,6 +182,8 @@ typedef enum {
     MN_MUL,
     MN_DIV,
     MN_IDIV,
+    MN_XCHG,
+    MN_MOVSXD,
     MN_JMP,
     MN_CALL,
     MN_JE,

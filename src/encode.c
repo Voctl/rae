@@ -58,6 +58,7 @@ static const MnEntry mn_table[] = {
     {"xor", MN_XOR}, {"cmp", MN_CMP}, {"test", MN_TEST},
     {"inc", MN_INC}, {"dec", MN_DEC}, {"neg", MN_NEG}, {"not", MN_NOT},
     {"imul", MN_IMUL}, {"mul", MN_MUL}, {"div", MN_DIV}, {"idiv", MN_IDIV},
+    {"xchg", MN_XCHG}, {"movsxd", MN_MOVSXD},
     {"shl", MN_SHL}, {"sal", MN_SHL}, {"shr", MN_SHR}, {"sar", MN_SAR},
     {"rol", MN_ROL}, {"ror", MN_ROR}, {"rcl", MN_RCL}, {"rcr", MN_RCR},
     {"jmp", MN_JMP}, {"call", MN_CALL},
@@ -1555,6 +1556,7 @@ static int writes_rsp(const Instr *ins)
     case MN_ROL: case MN_ROR: case MN_RCL: case MN_RCR:
     case MN_SETCC: case MN_CMOVCC:
     case MN_BSF: case MN_BSR: case MN_BSWAP: case MN_BTS: case MN_BTR: case MN_BTC:
+    case MN_XCHG: case MN_MOVSXD:
     case MN_INC: case MN_DEC: case MN_NEG: case MN_NOT:
         break;
     default:
@@ -1844,6 +1846,79 @@ static void encode_mul_div(Enc *e, const Instr *ins, int regfield)
     end_mem(e, &mp);
 }
 
+static void encode_xchg(Enc *e, const Instr *ins)
+{
+    if (!need_nops(e, ins, 2))
+        return;
+    const Operand *d = &ins->ops[0];
+    const Operand *s = &ins->ops[1];
+    int w;
+    if (d->kind == OP_REG) w = d->reg.reg->width;
+    else if (d->kind == OP_MEM) {
+        if (d->mem_size == 0) { eerr(e, ins->line, "xchg memory operand requires an explicit size"); return; }
+        w = d->mem_size;
+    } else { eerr(e, ins->line, "xchg operands must be registers or memory"); return; }
+    int sw = (s->kind == OP_REG) ? s->reg.reg->width : w;
+    if (sw != w) { eerr(e, ins->line, "xchg operand widths differ (%d and %d)", w, sw); return; }
+    if (w < 1 || w > 8) { eerr(e, ins->line, "invalid xchg width"); return; }
+    int opcode = (w == 1) ? 0x86 : 0x87;
+    if (s->kind == OP_REG && d->kind == OP_REG) {
+        int dcode = d->reg.reg->code, scode = s->reg.reg->code;
+        put_prefix_width(e, w);
+        emit_rex_rm(e, w == 8, scode, d, NULL,
+                    op_reg_force(d) || op_reg_force(s));
+        put8(e, opcode);
+        put8(e, (unsigned)(0xC0 | ((scode & 7) << 3) | (dcode & 7)));
+        return;
+    }
+    if (s->kind == OP_REG && d->kind == OP_MEM) {
+        MemPlan mp;
+        if (!begin_mem(e, ins, d, w, 1, 0, &mp)) return; /* read-modify-write */
+        put_prefix_width(e, w);
+        emit_rex_rm(e, w == 8, s->reg.reg->code, d, &mp, op_reg_force(s));
+        put8(e, opcode);
+        emit_rm_operand(e, s->reg.reg->code, d, &mp, ins->line);
+        end_mem(e, &mp);
+        return;
+    }
+    eerr(e, ins->line, "xchg supports reg,reg and mem,reg forms");
+}
+
+static void encode_movsxd(Enc *e, const Instr *ins)
+{
+    if (!need_nops(e, ins, 2))
+        return;
+    const Operand *d = &ins->ops[0];
+    const Operand *s = &ins->ops[1];
+    if (d->kind != OP_REG || d->reg.reg->width != 8) {
+        eerr(e, ins->line, "movsxd destination must be a 64-bit register");
+        return;
+    }
+    int sw;
+    if (s->kind == OP_REG) sw = s->reg.reg->width;
+    else if (s->kind == OP_MEM) sw = s->mem_size;
+    else { eerr(e, ins->line, "movsxd source must be a register or memory"); return; }
+    if (sw != 4) {
+        eerr(e, ins->line, "movsxd source must be 32 bits");
+        return;
+    }
+    int dcode = d->reg.reg->code;
+    put_prefix_width(e, 8);
+    if (s->kind == OP_REG) {
+        int scode = s->reg.reg->code;
+        emit_rex_rm(e, 1, dcode, s, NULL, op_reg_force(d) || op_reg_force(s));
+        put8(e, 0x63);
+        put8(e, (unsigned)(0xC0 | ((dcode & 7) << 3) | (scode & 7)));
+        return;
+    }
+    MemPlan mp;
+    if (!begin_mem(e, ins, s, 4, 0, 0, &mp)) return; /* read */
+    emit_rex_rm(e, 1, dcode, s, &mp, op_reg_force(d));
+    put8(e, 0x63);
+    emit_rm_operand(e, dcode, s, &mp, ins->line);
+    end_mem(e, &mp);
+}
+
 static void encode_instr(Enc *e, const Instr *ins)
 {
     check_rsp_write(e, ins);
@@ -1871,6 +1946,8 @@ static void encode_instr(Enc *e, const Instr *ins)
     case MN_MUL: encode_mul_div(e, ins, 4); break;
     case MN_DIV: encode_mul_div(e, ins, 6); break;
     case MN_IDIV: encode_mul_div(e, ins, 7); break;
+    case MN_XCHG: encode_xchg(e, ins); break;
+    case MN_MOVSXD: encode_movsxd(e, ins); break;
     case MN_SHL: case MN_SHR: case MN_SAR:
     case MN_ROL: case MN_ROR: case MN_RCL: case MN_RCR:
         encode_shift(e, ins);
